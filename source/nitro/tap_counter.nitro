@@ -1,0 +1,21 @@
+// Acid Citron v12: the red TAP button. A trigger atom's events counted into a value the voice
+// watches (each change accents: the note playing, or the next one), as Brume's TAP. flash: 1 for
+// 150 ms after each tap, for the LED on the button (a value LED atom).
+component acid_tap_counter
+{
+    i32 count = 0;
+    i32 hold = 0;
+    value_outport i32 tap_count = 0;
+    audio_outport f32 flash;
+    event_inport void tap
+    {
+        count++;
+        send tap_count count;
+        hold = cast(0.15 * EC.samplerate, i32);
+    }
+    process
+    {
+        flash = hold > 0 ? 1.0 : 0.0;
+        if (hold > 0) hold--;
+    }
+}

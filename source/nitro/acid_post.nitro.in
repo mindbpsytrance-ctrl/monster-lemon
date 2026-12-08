@@ -1,0 +1,42 @@
+// Acid Citron v12: the post core. The voice's 4x stream (os01, os23: four sub-samples per frame,
+// after the Muffler) and the accent's volume (acc_g, per frame: ramped across the frame) -> the
+// 4-band distortion -> the accent's gain -> the output ceiling -> the 128-tap decimator -> Volume.
+// Its DSP is acid_post.nitro.inc, which the bench runs inside the voice (one component).
+// A core of its own: the voice's 30 audio inputs were nearly all taken.
+component acid_post
+{
+    audio_inport f32<2> os01;
+    audio_inport f32<2> os23;
+    audio_inport f32 acc_g = 1.0;
+@INCLUDE acid_post_ports.nitro.inc@
+    audio_outport f32<2> out_lr;
+
+    const i32 STATE_READY = 1095320373;
+    i32 runtime_magic = 0;
+    f32 ag_prev = 1.0;
+
+@INCLUDE lib/fast.nitro.inc@
+@INCLUDE acid_post.nitro.inc@
+
+    process
+    {
+        if (runtime_magic != STATE_READY)
+        {
+            runtime_magic = STATE_READY;
+            post_reset();
+            ag_prev = 1.0;
+            fir = [@FIR@];
+        }
+        post_frame(dist, dist_tone, drv_lo, drv_lm, drv_hm, drv_hi, lvl_lo, lvl_lm, lvl_hm, lvl_hi,
+                   xo_1, xo_2, xo_3, type_lo, type_lm, type_hm, type_hi, volume, 1);   // v13d: the limiter always on (the user: no switch)
+        f32 a1 = acc_g;
+        f32 da = 0.25 * (a1 - ag_prev);
+        post_tick(os01[0], ag_prev + da);
+        post_tick(os01[1], ag_prev + 2.0 * da);
+        post_tick(os23[0], ag_prev + 3.0 * da);
+        post_tick(os23[1], a1);
+        ag_prev = a1;
+        f32 o = post_out();
+        out_lr = <o, o>;
+    }
+}

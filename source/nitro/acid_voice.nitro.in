@@ -1,0 +1,688 @@
+// Acid Citron: a monophonic bass line synthesizer in the manner of the TB-303 with Robin
+// Whittle's Devil Fish modifications, a native Bitwig device (Bitwig 6.1.7 / Patchbay).
+// Our own working name; the DSP is ours, after published analyses of the circuit.
+//
+// The voice, as the machine: VCO (saw, or the square its transistor shaper makes from the saw)
+// -> Overdrive (the oscillator's level into the filter, none .. 66.6x) -> the diode ladder
+// (the Grid's 303 Filter v7: Stinchcombe's H_tb, a1k0n's 100 Hz feedback high-pass and sweep fits)
+// -> VCA (the VEG, plus the accent sweep's lift) -> Muffler -> out; the VCA's output also
+// frequency-modulates the filter (Filter FM).
+// Devil Fish (Whittle's manual, v2.1D), all of it except the external inputs:
+//   Decay drives the VEG: its first half 16 ms .. 3 s, its second half the long decay with a
+//     sustain level from silence to full; a note ends with a short logarithmic release.
+//   Normal Decay / Accent Decay: the MEG's decay, 30 ms .. 3 s each (the stock 303: 0.2 .. 2 s,
+//     accented 0.2 s fixed).
+//   Soft Attack 0.3 .. 30 ms on non-accented notes (accented: 0.3 ms).
+//   Slide Time 60 .. 360 ms (the RC slew: 2.7 time constants).
+//   Sweep Speed Fast / Normal / Slow: the accent sweep circuit's C13, its charge carried from one
+//     accent to the next (Normal: the stock 303's, each accent squeals more than the last).
+//   Accent Sweep: Sweep / Sweep + Hi Res / Hi Res (the switch's three positions; Hi Res doubles
+//     the resonance's feedback: it self-oscillates; the sweep's lift of filter and VCA off in
+//     the last).
+//   Filter Tracking: 0 .. 2.7 kHz per octave, linear, zero near C2 (MIDI 36).
+//   Env Mod from zero to three times the 303's; Cut Off wider (up to ~5 kHz).
+//   Muffler Off / Soft / Hard: the VCA's output clipped above its bass.
+//   Accent: from the note's velocity (75 % and up), or held on (the pushbutton).
+// Notes: monophonic, last note priority. A note played over a held one slides to its pitch
+// without a new trigger (the 303's slide: tied notes); releasing it slides back to the key still
+// held. Pitch bend arrives as PARAMETER_TRANSPOSE.
+//
+// Runs at 4x the host rate (OS sub-samples per frame), decimated by a 128-tap Kaiser FIR.
+component acid_voice
+{
+    event_inport NoteEvent note_in
+    {
+        if (note_in.type == note_in.NOTE_ON)
+        {
+            i32 w = 0;
+            for (i32 j = 0; (j < depth); ++j)
+            {
+                if (stack[j] != note_in.key)
+                {
+                    stack[w] = stack[j];
+                    w = w + 1;
+                }
+            }
+            depth = w;
+            if (depth < 16)
+            {
+                stack[depth] = note_in.key;
+                depth = depth + 1;
+            }
+            key = cast(note_in.key, f32);
+            if (!held && slide_next)
+            {
+                // v13 (the user: a Tap for the slide): the tapped next note is tied, its pitch glides from
+                // the last one, no new filter envelope (the 303's slide)
+                slide_next = false;
+                transpose = 0.0;
+                vel_in = note_in.v;
+                held = true;
+                tie = true;
+            }
+            if (!held)
+            {
+                key_now = key;          // a new phrase: no slide, a new trigger
+                transpose = 0.0;
+                vel_in = note_in.v;
+                held = true;
+                trig = true;
+            }
+        }
+        if (note_in.type == note_in.PARAMETER_TRANSPOSE)
+        {
+            transpose = note_in.v;
+        }
+        if (note_in.type == note_in.NOTE_OFF)
+        {
+            i32 w = 0;
+            for (i32 j = 0; (j < depth); ++j)
+            {
+                if (stack[j] != note_in.key)
+                {
+                    stack[w] = stack[j];
+                    w = w + 1;
+                }
+            }
+            depth = w;
+            if (depth > 0)
+                key = cast(stack[depth - 1], f32);   // back to the key still held, sliding
+            else
+                held = false;
+        }
+    }
+
+    // Order must match the device document's nitro_inputs (build_device.py).
+    audio_inport f32 tune = 0.0;          // semitones
+    // v2: the knobs with a log travel are plain 0..1 knobs, mapped here (v1 declared them in Bitwig's
+    // log domain, which the core didn't receive as values: the filter stuck shut in Bitwig)
+    audio_inport f32 cutoff = 0.2847;     // 0..1: 200 Hz .. 5 kHz (log; v3, was 60 Hz: shut), where it sings with Env Mod at 0
+    audio_inport f32 res = 0.7;           // 0..1
+    audio_inport f32 env_mod = 0.5;       // 0..1: the MEG's sweep, 0 .. 3x the 303's
+    audio_inport f32 decay = 0.5;         // 0..1: the VEG (0.5: the 303's long decay)
+    audio_inport f32 accent = 0.6;        // 0..1 (v3): the accent, the filter's sweep and the VCA's lift together (as the 303's knob)
+    audio_inport f32 overdrive = 0.35;    // 0..1 (v3): 0 the 303's level; up: the filter driven 1..8x and its output stage distorting
+    audio_inport f32 norm_decay = 0.7;    // 0..1: 30 ms .. 3 s (log), the MEG's decay on normal notes (v10: 0.75 s; v1-v9 0.4 s)
+    audio_inport f32 acc_decay = 0.412;   // 0..1: 30 ms .. 3 s (log), on accented notes
+    audio_inport f32 soft_attack = 0.333; // 0..1: 0.3 .. 300 ms (log; v13, was .. 30 ms), normal notes' attack (33 %: 3 ms)
+    audio_inport f32 slide = 0.2545;      // 0..1 (v3): 20 ms .. 1.5 s (log), 60 ms by default
+    audio_inport f32 tracking = 0.0;      // 0..1: filter tracking, up to 2.7 kHz per octave
+    audio_inport f32 filter_fm = 0.0;     // 0..1: the VCA's output into the filter's frequency
+    audio_inport f32 acc_attack = 0.0;    // 0..1 (v5): the accent envelope's rise, 1 .. 200 ms (log)
+    audio_inport f32 vel_amp = 0.5;      // 0..1 (v7): the velocity into the VCA: level = velocity ^ this (0: none, 1: -9 dB at 45)
+    audio_inport f32 bass = 0.5;         // 0..1 (v10): the sub before the filter: 0 the 303's input coupling (60 % of it cut), 1 all of it
+    // v11 (the user: the other models' and mods' options)
+    audio_inport f32 sub = 0.0;           // 0..1: sub-oscillator level (TD-3-MO, JC303), into the filter with the VCO
+    audio_inport f32 acc_vol = 0.6;       // 0..1: the accent's volume lift, apart from its filter sweep (Phoscyon's split)
+    audio_inport f32 release = 0.301;     // 0..1: the note's end, -60 dB in 3.5 ms .. 3.5 s (log; 30 %: the Devil Fish's 28 ms)
+    audio_inport f32 env_attack = 0.0;    // 0..1: the filter envelope's attack, 0 .. 300 ms (Phoscyon, x0xi0)
+    value_inport i32 wave = 0;            // 0 saw, 1 square
+    value_inport i32 sweep_speed = 1;     // 0 fast, 1 normal, 2 slow, 3 off (v11: the Devil Fish's position 0)
+    value_inport i32 hi_res = 0;          // v4: 1 Hi Res (twice the feedback: self-oscillates); the accent stays on
+                                          // (v1-v3's Devil Fish 3-way switch turned the accent off in its Hi Res position)
+    value_inport i32 muffler = 0;         // 0 off, 1 soft, 2 hard
+    value_inport i32 accent_lock = 0;     // 0 from velocity, 1 every note fully accented
+    value_inport i32 sub_oct = 0;         // v11: 0 -1 octave square, 1 -2 octaves 25 % pulse (JC303)
+    value_inport i32 fm_src = 0;          // v11: Filter FM from 0 the VCA's output, 1 the filter's (before the VCA: continuous, inverted)
+    value_inport i32 tap = 0;             // v12: the Tap button's count (a trigger counted by the device's tap core): each tap accents
+    value_inport i32 tap_slide = 0;       // v13: the Tap Slide button's count: each tap ties the next note
+//@BENCH
+@INCLUDE acid_post_ports.nitro.inc@
+    value_inport i32 limiter = 1;         // v13c: the output limiter; v13d: always on in the device (the bench can turn it off)
+    audio_outport f32<2> out_lr;
+//@DEVICE
+    // v12: the voice's 4x stream (after the Muffler) and the accent's volume, into the post core
+    audio_outport f32<2> os01;
+    audio_outport f32<2> os23;
+    audio_outport f32 acc_g;
+//@END
+
+    const i32 OS = 4;
+    const f32 ANALOG = 0.6;
+    const f32 FS4 = 4.0 * EC.samplerate;
+    const f32 INV_FS4 = 1.0 / (4.0 * EC.samplerate);
+    const f32 PI_OVER_FS = 3.14159265 / (4.0 * EC.samplerate);
+    const f32 F_MAX = 0.2 * (4.0 * EC.samplerate);
+    const f32 LN2_12 = 0.057762265;
+    const f32 LN01 = -2.3025851;
+    // the filter (the Grid's 303 Filter v7)
+    const f32 W_OSC = 1.4142;
+    const f32 C1 = 2.0;
+    const f32 K_OSC = 17.0;
+    const f32 K_REL = 0.995;
+    const f32 SKEW_N = 1.0 / (1.0 - 0.018315639);
+    const f32 FB_HP = 100.0;
+    const f32 OUT_HP = 16.0;            // Devil Fish: 32 Hz down 1 dB (the 303: 5 dB)
+    const f32 OUT_COMP = 0.45;
+    const f32 OUT_LEVEL = 0.92;         // the device's level: about -14 LUFS on a line at the defaults
+    // v4 (the filter's audit): the oscillator's level into the filter. v1-v3 sent it 5x hotter (the Grid
+    // module's Drive 0.45): the input pair saturated all the time and quenched the resonance (5-8 % of
+    // the energy around the cutoff at res 0.8, against 26-61 % for a linear ladder); now Overdrive's job
+    const f32 PRE = 0.8;                // v6 (the user: not aggressive, the resonance whistles and thins the bass): the ladder driven harder, between demo A (1.74) and v4 (0.35)
+    const f32 OD_MAX = 66.6;
+    const f32 HI_RES = 1.5;             // Hi Res (v6: x2 was only a whistle)
+    const f32 HI_TRIM = 0.5;            // v4: its self-oscillation brought back to the others' level
+    // envelopes and accent
+    // v8 (the user: accents went far up and stopped resonating): the accent's sweep in octaves over the
+    // note's cutoff path (a control voltage into the filter's expo converter, as the circuit), not 4 kHz added
+    // (a line of loud notes piled the charge up to 5 .. 8 kHz)
+    const f32 ACC_OCT = 1.0;            // the whole envelope's path shifted up to an octave (x Accent, x the sweep)
+    const f32 ACC_VOL_MAX = 7.2;        // v5: x (1 + PUNCH): the accent's lift kept above the punch (v3: 4, up to +14 dB)
+    const f32 PUNCH = 0.6;
+    const f32 SUB_LEVEL = 0.9;          // v11: the sub at full, against the VCO (+-1)
+    const f32 FM_PRE_G = 1.5;           // v11: the pre-VCA FM source's level (the Devil Fish's: stronger)
+    const f32 SAW_CURVE = 0.0;         // v9: the ramp's curve (Bidoo's 2 (p + 0.12 p (1 - p)) - 1)
+    const f32 FWD_CUT = 0.6;            // v9: the sub's share taken out before the ladder (Bass at 0)
+    const f32 RES_TOP = 0.99;           // v10: the loop gain at full Resonance (of the threshold)
+    const f32 A_FWD = 1.0 - exp(-6.2831853 * 92.0 / (4.0 * EC.samplerate));
+    const f32 A_VCA = 1.0 - exp(-1.0 / (0.0007 * 4.0 * EC.samplerate));   // v8: the VCA's gain smoothed, 0.7 ms (no click at the attack)
+    const f32 A_SM = 1.0 - exp(-1.0 / (0.01 * EC.samplerate));   // v13: the controls' smoothing, 10 ms (per frame)
+    const i32 TAP_GRACE = cast(0.025 * EC.samplerate, i32);       // v13: a tap up to 25 ms late still accents its note
+    const f32 A_TAP = 1.0 - exp(-2.2 / (0.0015 * 4.0 * EC.samplerate));   // v12: a tap's MEG rise, 1.5 ms
+    const f32 A_VG = 1.0 - exp(-1.0 / (0.002 * 4.0 * EC.samplerate));   // v7: 2 ms
+    const f32 OUT_TRIM = 0.47;          // v6: the level after the Overdrive's stage (its clipping set it: the harder drive's)
+    const f32 E_CAP = 8000.0;           // v6: the envelope sweep's soft ceiling              // v5: the main envelope into the VCA (Open303: 0.45)
+    const f32 SH_T = 2.0;               // the Overdrive stage's clipping level
+    const f32 OD_IN = 1.0986123;        // ln of the filter's input drive at 100 % (v8: 3x; v3-v7: 5x)
+    // v8 (the user: the Overdrive destroyed the sound, a tube's wanted): the stage's drive 1 .. 30x
+    // (v3-v7: up to 100x, 15x at the default, into tanh) into a soft asymmetric curve: the positive
+    // swing bends from the start (x / (1 + x)), the negative one later and higher (x / sqrt(1 + x^2 / 4), up to
+    // 2): low, even harmonics growing with the drive, a triode's
+    const f32 OD_SH = 3.4011974;        // ln 30
+    const f32 OD_MK = 0.0;           // ln of the level's lift at 100 %
+    const f32 SH_A = 0.3;               // the reference amplitude for the shaper's makeup
+    const f32 OD_COMP = 0.3;       // the input drive's level back: drive^-OD_COMP
+    const f32 SH_B = 0.25;
+    const f32 SH_DC = 1.0 - 6.2831853 * 5.0 / (4.0 * EC.samplerate);   // 5 Hz
+    const f32 SH_SB = 0.24491866;       // tanh(SH_B)
+    const f32 SH_IN = 1.0638133;        // 1 / (1 - tanh(SH_B)^2)
+    const f32 TAU_FAST = 0.25;          // Sweep Speed's C13 time constants, s
+    const f32 TAU_NORM = 0.012;         // v8 (the user: Normal's accent far too slow; 0.06 peaked at 58 ms)
+    const f32 TAU_SLOW = 0.16;
+    const f32 G_NORM = 1.35;            // v8: with the faster lag, the same height (v7: 1.8)
+    const f32 G_SLOW = 3.6;
+    const f32 FAST_SUB = 0.6;
+    const f32 REL_TAU = 0.004;          // the note's end: a log decay, -60 dB in 28 ms
+    const f32 ACC_ATTACK = 0.001;       // v8: 1 ms (0.3 ms clicked, the user)
+    const f32 TRACK_HZ = 2700.0;
+    const f32 TRACK_ZERO = 36.0;
+    const f32 FM_ST = 36.0;             // Filter FM at 100 %: semitones per unit of VCA output
+    const f32 MUFF_HZ = 180.0;
+    const f32 VCO_DRIFT = 0.03;         // semitones
+    const i32 STATE_READY = 1095320372;
+
+    i32 runtime_magic = 0;
+    // notes
+    i32[16] stack;
+    i32 depth = 0;
+    bool held = false;
+    bool trig = false;
+    f32 key = 60.0;
+    f32 key_now = 60.0;
+    f32 transpose = 0.0;
+    f32 vel_in = 0.0;
+    // the VCO
+    f32 phase = 0.0;
+    f32 sq_hp = 0.0;
+    f32 fwd_lp = 0.0;       // v9: the input coupling's low-pass state
+    i32 sub_cnt = 0;        // v11: the VCO's cycles, counted for the sub (phase-locked)
+    bool m_att = false;     // v11: the MEG in its attack
+    f32 vca = 0.0;          // v8: the VCA's smoothed gain
+    f32 ag = 1.0;           // v12: the accent's volume, smoothed (a pure gain after the distortion)
+    i32 tap_seen = 0;       // v12: the Tap count last seen
+    bool tap_next = false;  // a tap between notes: the next note accented
+    bool tap_hit = false;   // a tap during a note: its accent fired again
+    bool m_tap = false;     // the MEG rising for a tap (1.5 ms at least: no click mid-note)
+    i32 slide_seen = 0;     // v13: the Tap Slide count last seen
+    bool slide_next = false;   // the next note tied
+    bool tie = false;       // a tied note arrived
+    i32 since_trig = 100000;   // frames since the last trigger (a tap just after a note still accents it)
+    f32 ra_acc = 1.0;       // v13: the accent's own rise (Acc Attack), from 0 at each note
+    f32[16] sm;             // v13: the knobs and switches smoothed (no zipper, no clicks)
+    bool sm_ok = false;
+    f32 vg = 1.0;           // v7: the velocity's level, latched per note
+    f32 vg_s = 1.0;         // (smoothed: no click when it changes under a release)
+    f32 ae_rise = 0.0;      // v5: the accent envelope after its attack
+    // envelopes
+    f32 meg = 0.0;
+    f32 acc = 0.0;
+    f32 lag = 0.0;
+    f32 veg = 0.0;
+    i32 stage = 0;          // 0 idle / release, 1 attack, 2 decay
+    f32 att_coef = 0.0;
+    // the filter (one channel)
+    f32 s1 = 0.0;
+    f32 s2 = 0.0;
+    f32 s3 = 0.0;
+    f32 s4 = 0.0;
+    f32 z = 0.0;
+    f32 zo = 0.0;
+    f32 q0 = 0.0;
+    f32 q1 = 0.0;
+    f32 q2 = 0.0;
+    f32 q3 = 0.0;
+    f32 q4 = 0.0;
+    f32 dc_x = 0.0;
+    f32 dc_y = 0.0;
+    f32 muff_lp = 0.0;
+    f32 fm_y = 0.0;         // the last VCA output (Filter FM)
+//@DEVICE
+    f32[4] oss;             // v12: this frame's sub-samples, out to the post core
+//@BENCH
+@INCLUDE acid_post.nitro.inc@
+//@END
+
+@INCLUDE lib/sat.nitro.inc@
+@INCLUDE lib/analog.nitro.inc@
+@INCLUDE lib/fast.nitro.inc@
+
+    void reset()
+    {
+        depth = 0; held = false; trig = false; key = 60.0; key_now = 60.0; transpose = 0.0;
+        phase = 0.0; sq_hp = 0.0; fwd_lp = 0.0; sub_cnt = 0; m_att = false; tap_next = false; tap_hit = false; m_tap = false; ag = 1.0; slide_next = false; tie = false; since_trig = 100000; ra_acc = 1.0; sm_ok = false; meg = 0.0; acc = 0.0; lag = 0.0; ae_rise = 0.0; vca = 0.0; vg = 1.0; vg_s = 1.0; veg = 0.0; stage = 0;
+        s1 = 0.0; s2 = 0.0; s3 = 0.0; s4 = 0.0; z = 0.0; zo = 0.0;
+        q0 = 0.0; q1 = 0.0; q2 = 0.0; q3 = 0.0; q4 = 0.0; dc_x = 0.0; dc_y = 0.0;
+        muff_lp = 0.0; fm_y = 0.0;
+    }
+
+    // v13: a control smoothed (frame rate); the first frame starts at its value
+    f32 smooth(i32 k, f32 x)
+    {
+        if (!sm_ok)
+            sm[k] = x;
+        sm[k] = sm[k] + A_SM * (x - sm[k]);
+        return sm[k];
+    }
+
+    f32 clamp01(f32 x)
+    {
+        return fmax(0.0, fmin(1.0, x));
+    }
+
+    // a one-pole's coefficient for a time constant in seconds, at the sub-sample rate
+    f32 pole(f32 tau)
+    {
+        return 1.0 - exp(-INV_FS4 / fmax(0.00001, tau));
+    }
+
+    // PolyBLEP: the band-limited step's residual at phase t (increment dt)
+    f32 th(f32 x)            // v14: tanh (Nitro has none)
+    {
+        f32 c = fmin(fmax(x, -15.0), 15.0);
+        return 1.0 - 2.0 / (exp(c + c) + 1.0);
+    }
+
+    f32 blep(f32 t, f32 dt)
+    {
+        if (t < dt)
+        {
+            f32 x = t / dt;
+            return x + x - x * x - 1.0;
+        }
+        if (t > 1.0 - dt)
+        {
+            f32 x = (t - 1.0) / dt;
+            return x * x + x + x + 1.0;
+        }
+        return 0.0;
+    }
+
+    // v8: the Overdrive's tube curve (slope 1 at 0, asymmetric: even harmonics)
+    f32 tube(f32 x)
+    {
+        return x >= 0.0 ? x / (1.0 + x) : x / sqrt(1.0 + 0.25 * x * x);
+    }
+
+    process
+    {
+        if (runtime_magic != STATE_READY)
+        {
+            runtime_magic = STATE_READY;
+            reset();
+            an_init(STATE_READY);
+//@BENCH
+            post_reset();
+            fir = [@FIR@];
+//@END
+        }
+//@BENCH
+        post_frame(dist, dist_tone, drv_lo, drv_lm, drv_hm, drv_hi, lvl_lo, lvl_lm, lvl_hm, lvl_hi,
+                   xo_1, xo_2, xo_3, type_lo, type_lm, type_hm, type_hi, volume, limiter);
+//@END
+
+        // ---- this frame's settings
+        // v10 (audit 2): the loop gain follows the knob (as Bidoo; TriggerFish's circuit: 0.86 at full);
+        // v1-v9's 1 - exp(-4 r) put 95 % of the threshold at 70 %: most of the travel whistled, no body
+        // v13 (the user: the controls clicked): every knob that the sound follows at once smoothed, and the
+        // switches crossfaded
+        f32 res_k = smooth(0, clamp01(res));
+        f32 od_k = smooth(1, clamp01(overdrive));
+        f32 em_k = smooth(2, clamp01(env_mod));
+        f32 bass_k = smooth(3, clamp01(bass));
+        f32 acc_k = smooth(4, clamp01(accent));
+        f32 cut_k = smooth(5, clamp01(cutoff));
+        f32 av_k = smooth(6, clamp01(acc_vol));
+        f32 trk_k = smooth(7, clamp01(tracking));
+        f32 fm_k = smooth(8, clamp01(filter_fm));
+        f32 sub_k = smooth(10, clamp01(sub));
+        f32 tune_k = smooth(11, tune);
+        f32 hi_k = smooth(12, hi_res == 1 ? 1.0 : 0.0);
+        f32 wv_k = smooth(13, wave == 1 ? 1.0 : 0.0);
+        f32 mf_k = smooth(14, muffler == 0 ? 6.9077553 : (muffler == 1 ? -2.1202635 : -3.2188758));   // ln of its clip level: 1000 (off), 0.12, 0.04
+        f32 fs_k = smooth(15, fm_src == 1 ? 1.0 : 0.0);
+        sm_ok = true;
+        f32 rs = RES_TOP * res_k;
+        f32 od = od_k;
+        // v3 (the user: silent at 0, muffled rather than distorted): 0 is the 303's level; up, the stage
+        // after the filter clips (asymmetric, as a transistor). Driving the filter's input harder only
+        // muffled it at v3's level; v4: from the lower level, up to 5x (the old thick, compressed filter)
+        f32 pre = PRE * exp(od * OD_IN);              // the filter's input drive
+        f32 gd = exp(od * OD_SH);                     // the tube stage's drive
+        // its makeup: a reference amplitude (SH_A) comes out as at 0 (both swings' mean), times a lift (OD_MK, ln)
+        f32 ra = SH_A / SH_T;
+        f32 rd = gd * ra;
+        f32 shg = (tube(ra) - tube(-ra)) / (tube(rd) - tube(-rd)) * gd * exp(od * OD_MK);
+        // the level back: half the overdrive's gain (overdriven = louder, as the machine), none below the 303's
+        f32 post0 = OUT_LEVEL * exp(-0.5 * log(PRE));   // the level at the 303's drive (the Overdrive's own makeup below)
+        f32 post_sh = exp(-OD_COMP * od * OD_IN);      // (the input drive's level back, partly)
+        f32 em = em_k;
+        f32 fwd_cut = FWD_CUT * (1.0 - bass_k);   // v10 (the user, torn between the two): a knob
+        // v10: 50 % is a 303 at half (m 0.5 in a1k0n's fit; v1-v9: m 0.75), the Devil Fish's reach (1.5) kept
+        f32 m = 1.5 * exp(1.5849625 * log(fmax(0.0001, em)));
+        f32 ak = acc_k;
+        f32 fb = fmax(1.0, 200.0 * exp(cut_k * 3.2188758) - 103.0);   // 200 Hz .. 5 kHz
+        f32 cpos = (log(fb) - 5.22617) / 1.70419;
+        f32 e_end = fb * exp(-0.68383 * m) + 103.0;
+        // v6: the fit is the 303's knob range; above it (Cut Off > ~55 %) it ran to 9 .. 75 kHz, the
+        // sweep spent the note out of hearing: soft-capped near E_CAP
+        f32 e_fit = exp(5.55921 + 2.17788 * cpos + 1.99224 * m) + 103.0;
+        f32 e_top = fmin(F_MAX, fmax(1.5 * e_end, 1.0 / sqrt(1.0 / (e_fit * e_fit) + 1.0 / (E_CAP * E_CAP))));
+        f32 span = (e_top - e_end) * fmin(1.0, 6.0 * em);    // the Devil Fish's Env Mod reaches zero
+        // v9: the envelope sweeps in octaves (the MEG drives the filter's expo converter, as TriggerFish,
+        // Bidoo and Open303 do): same top and end, more time through the mids (v1-v8: linear in Hz)
+        f32 ln_span = log((e_end + span) / e_end);
+        // the MEG's decay, 30 ms .. 3 s: normal notes', accented notes', a softer accent between the two
+        // on the log of the time (v3; v2 mixed the coefficients: a 1 % accent took 13 % of a short decay)
+        f32 ln_n = clamp01(norm_decay) * 4.6051702;
+        f32 ln_a = clamp01(acc_decay) * 4.6051702;
+        // the VEG: Decay's first half the decay time (to 10 %), its second half the sustain
+        f32 dk = clamp01(decay);
+        f32 veg_t = dk < 0.5 ? 0.016 * exp(dk * 2.0 * 5.2311086) : 3.0;   // 16 ms .. 3 s
+        f32 veg_sus = dk < 0.5 ? 0.0 : (dk - 0.5) * 2.0;
+        f32 kv = exp(LN01 * INV_FS4 / veg_t);
+        f32 krel = exp(-INV_FS4 / (0.0005 * exp(clamp01(release) * 6.9077553)));   // v11: tau 0.5 ms .. 0.5 s
+        f32 av = ACC_VOL_MAX * av_k;           // up to +14 dB (v11: its own knob; v3-v10: Accent's)
+        f32 a_sl = pole(0.02 * exp(clamp01(slide) * 4.3174881) / 2.7);   // 20 ms .. 1.5 s
+        f32 a_att = pole(0.001 * exp(clamp01(acc_attack) * 5.2983174) / 2.2);   // 1 .. 200 ms (to 90 %)
+        f32 trk = trk_k * TRACK_HZ / 12.0;     // Hz per semitone
+        f32 fm = fm_k * FM_ST;
+        i32 speed = sweep_speed;
+        f32 a_lag = pole(speed == 0 ? TAU_FAST : (speed == 2 ? TAU_SLOW : TAU_NORM));
+        f32 g_lag = speed == 2 ? G_SLOW : G_NORM;
+        f32 r_mix = res_k;                          // the Res pot's second gang: direct pulse .. lag
+        f32 sub_g = SUB_LEVEL * sub_k;
+        i32 sub_n = sub_oct == 1 ? 4 : 2;
+        f32 inv_sub_n = sub_oct == 1 ? 0.25 : 0.5;
+        f32 t_ma = 0.3 * clamp01(env_attack) * clamp01(env_attack);
+        f32 a_ma = t_ma > 0.0005 ? pole(t_ma / 2.2) : 1.0;
+        f32 a_muff = pole(1.0 / (6.2831853 * MUFF_HZ));
+        f32 a_sq = pole(1.0 / (6.2831853 * 8.0));          // v13d: only a DC blocker (40 Hz drooped the bass notes' tops)
+
+        an_frame(ANALOG);
+        an_bias(1, 0.08);
+        an_bias(2, 0.06);
+        an_bias(3, 0.08);
+        an_bias(4, 0.06);
+        f32 rk_n = fmin(0.999, rs * an_kk);
+        f32 rk = rk_n + hi_k * (rs * HI_RES * an_kk - rk_n);
+        f32 post = post0 * (1.0 + OUT_COMP * K_OSC * fmin(0.999, rk)) * (1.0 + (HI_TRIM - 1.0) * res_k * hi_k);
+        f32 gh = tan_w(FB_HP * PI_OVER_FS);
+        f32 ah = 1.0 / (1.0 + gh);
+        f32 go = tan_w(OUT_HP * PI_OVER_FS);
+        f32 ao = 1.0 / (1.0 + go);
+
+        // v12 (the user: the TD-3's red Tap button): a tap fully accents the next note; v13 (the user:
+        // quantized to a note, not in the middle of one): no accent fired mid-note any more, except for a tap
+        // up to 25 ms after its note started (played a little late: that note is accented)
+        i32 tap_now = tap;
+        if (tap_now != tap_seen)
+        {
+            tap_seen = tap_now;
+            if (held && since_trig < TAP_GRACE)
+                acc = 1.0;
+            else
+                tap_next = true;
+        }
+        i32 sl_now = tap_slide;
+        if (sl_now != slide_seen)
+        {
+            slide_seen = sl_now;
+            slide_next = true;
+        }
+        // a tied note (Tap Slide): the VEG back up if it was released, the MEG and the accent go on
+        if (tie)
+        {
+            tie = false;
+            if (veg < 0.001)
+                trig = true;    // the voice was silent: the envelopes start again, the pitch still glides
+            else if (stage == 0)
+                stage = 1;
+        }
+        since_trig = since_trig < 100000 ? since_trig + 1 : since_trig;
+        // a new note: the MEG restarts, the VEG attacks from where it is
+        if (trig)
+        {
+            trig = false;
+            since_trig = 0;
+            ra_acc = 0.0;       // v13: the accent rises again from nothing (Acc Attack)
+            // v11: the MEG's attack (0: the 303's instant start)
+            m_att = a_ma < 1.0;
+            m_tap = false;
+            if (!m_att)
+                meg = 1.0;
+            // v3 (the user): the accent's intensity is the velocity, squared (soft notes hardly
+            // accented, 127 the full accent); v2's threshold knob dropped
+            acc = accent_lock == 1 || tap_next ? 1.0 : clamp01(vel_in) * clamp01(vel_in);
+            tap_next = false;
+            // v7 (the user): the level follows the velocity too
+            vg = exp(clamp01(vel_amp) * log(fmax(0.01, clamp01(vel_in))));
+            stage = 1;
+            f32 ta = 0.0003 * exp(clamp01(soft_attack) * 6.9077553);   // 0.3 .. 300 ms (v13, the user: hardly
+                                                                                // audible; v3-v12: .. 30 ms)
+            att_coef = pole(ta * exp(acc * log(ACC_ATTACK / ta)) / 2.2);   // accented: towards 0.3 ms
+        }
+        f32 kd = exp(LN01 * INV_FS4 / (0.03 * exp(ln_n + (ln_a - ln_n) * acc)));
+        if (!held && stage != 0)
+            stage = 0;          // released
+        f32 kt_target = key;
+        f32 pitch_base = tune_k + transpose + VCO_DRIFT * an_drift - 69.0;
+
+        for (i32 i = 0; i < OS; ++i)
+        {
+            // ---- pitch: the slide's RC slew towards the key
+            key_now = key_now + a_sl * (kt_target - key_now);
+            f32 f0 = 440.0 * exp((key_now + pitch_base) * LN2_12);
+            f32 dt = fmin(0.45, f0 * INV_FS4);
+            // ---- the VCO
+            phase = phase + dt;
+            if (phase >= 1.0)
+            {
+                phase = phase - 1.0;
+                sub_cnt = sub_cnt + 1;
+                if (sub_cnt >= sub_n)
+                    sub_cnt = 0;
+            }
+            f32 saw = phase + phase - 1.0 - blep(phase, dt);
+            // v9: a slightly curved ramp (Bidoo's 0.12): a little even-harmonic thickness
+            // v14 (the user: the 303's own waveforms): Open303's saw is a straight ramp (its bow on a scope is
+            // the input coupling's, modelled below); v9-v13's curve (Bidoo's) dropped
+            saw = saw + SAW_CURVE * (1.0 - saw * saw);
+            f32 osc = saw;
+            if (wv_k > 0.0001)
+            {
+                // the transistor shaper: a little under half the period high, then the coupling's droop
+                // (v13: crossfaded from the saw when switched)
+                // v14 (the user: the 303's square, not a perfect one): Open303's, measured on a 303: the ramp
+                // through the transistor shaper, -tanh(69.8 saw + 4.37): high for 47 % of the cycle, the edge at
+                // the ramp's reset hard (band-limited), the other one the shaper's (about 1.4 % of the cycle)
+                f32 sq = -th(69.8 * (phase + phase - 1.0) + 4.37) + blep(phase, dt);
+                sq_hp = sq_hp + a_sq * (sq - sq_hp);
+                osc = saw + wv_k * (0.9 * (sq - sq_hp) - saw);
+            }
+            // v11: the sub-oscillator, locked to the VCO's cycles: -1 octave square or -2 octaves 25 % pulse
+            if (sub_g > 0.0)
+            {
+                f32 sp = (cast(sub_cnt % sub_n, f32) + phase) * inv_sub_n;
+                f32 sdt = dt * inv_sub_n;
+                f32 pw = sub_oct == 1 ? 0.25 : 0.5;
+                f32 sp2 = sp - pw;
+                if (sp2 < 0.0)
+                    sp2 = sp2 + 1.0;
+                f32 sq_s = (sp < pw ? 1.0 : -1.0) + blep(sp, sdt) - blep(sp2, sdt) + (1.0 - 2.0 * pw);
+                osc = osc + sub_g * sq_s;
+            }
+
+            // ---- the envelopes
+            if (stage == 1)
+            {
+                veg = veg + att_coef * (1.0 - veg);
+                if (veg > 0.999)
+                {
+                    veg = 1.0;
+                    stage = 2;
+                }
+            }
+            else if (stage == 2)
+                veg = veg_sus + (veg - veg_sus) * kv;
+            else
+                veg = veg * krel;
+            // v13 (the user: Acc Attack worked badly): the accent rises from 0 at each note over Acc Attack,
+            // times the MEG's decay (v5-v12 chased the decaying MEG upwards: slow settings never got there)
+            ra_acc = ra_acc + a_att * (1.0 - ra_acc);
+            f32 ae = meg * acc * ra_acc;
+            if (m_att)
+            {
+                meg = meg + (m_tap ? fmin(a_ma, A_TAP) : a_ma) * (1.02 - meg);
+                if (meg >= 1.0)
+                {
+                    meg = 1.0;
+                    m_att = false;
+                    m_tap = false;
+                }
+            }
+            else
+                meg = meg * kd;
+            // the accent sweep circuit: C13 charged by the accent pulse, its charge carried on
+            lag = lag + a_lag * (ae - lag);
+            f32 sweep = speed == 0 ? fmax(0.0, ae - FAST_SUB * lag) : (1.0 - r_mix) * ae + r_mix * g_lag * lag;
+            // v11: Off (the Devil Fish's position 0): no sweep on the filter; accents still lift the VCA
+            f32 sw_f = speed == 3 ? 0.0 : sweep;
+            f32 sw_v = speed == 3 ? ae : sweep;
+
+            // ---- the filter's frequency
+            f32 fz = e_end * exp(ln_span * meg) * exp(ACC_OCT * 0.69314718 * ak * sw_f) + trk * (key_now - TRACK_ZERO);
+            f32 f = fmax(5.0, fmin(F_MAX, fmax(5.0, fz) * exp((an_dn + fmax(-60.0, fmin(60.0, fm * fm_y))) * LN2_12)));
+            f32 xh = fmin(4.0, FB_HP / f);
+            f32 ka = rk * K_OSC * (1.0 + xh * (1.4656 + xh * (0.48099 - 0.029539 * xh)));
+            f32 lx = log(1.0 + xh);
+            f32 fs = f * exp(-lx * (0.73813 + lx * (-0.20937 + 0.030500 * lx)));
+            f32 g = tan_w(fmin(0.75, fs * PI_OVER_FS)) / W_OSC;
+
+            // ---- the diode ladder (one sample, the tanh gains from the previous one)
+            f32 gi = g * asat_gain(q0, 0);
+            f32 e2 = g * an_m[0] * asat_gain(q1, 1);
+            f32 e3 = g * an_m[1] * asat_gain(q2, 2);
+            f32 e4 = g * an_m[2] * asat_gain(q3, 3);
+            f32 e5 = g * an_m[3] * asat_gain(q4, 4);
+            f32 l1 = C1 * e2;
+            f32 m1 = 1.0 + l1;
+            f32 c1 = -l1 / m1;
+            f32 p1 = C1 * gi / m1;
+            f32 r1 = s1 / m1;
+            f32 m2 = 1.0 + e2 + e3 + e2 * c1;
+            f32 c2 = -e3 / m2;
+            f32 p2 = (e2 * p1) / m2;
+            f32 r2 = (s2 + e2 * r1) / m2;
+            f32 m3 = 1.0 + e3 + e4 + e3 * c2;
+            f32 c3 = -e4 / m3;
+            f32 p3 = (e3 * p2) / m3;
+            f32 r3 = (s3 + e3 * r2) / m3;
+            f32 m4 = 1.0 + e4 + e5 + e4 * c3;
+            f32 p4 = (e4 * p3) / m4;
+            f32 r4 = (s4 + e4 * r3) / m4;
+            // v9 (the user: no body): the 303's input coupling network (around 92 Hz, as TriggerFish /
+            // Bidoo): 60 % of the sub taken out before the ladder, the mids stand forward
+            fwd_lp = fwd_lp + A_FWD * (osc - fwd_lp);
+            f32 x = (osc - fwd_cut * fwd_lp) * pre + an_hiss();
+            f32 y4 = (p4 * (x + ka * ah * z) + r4) / (1.0 + p4 * ka * ah);
+            f32 hp = ah * (y4 - z);
+            f32 u = x - ka * hp;
+            f32 y3 = p3 * u + r3 - c3 * y4;
+            f32 y2 = p2 * u + r2 - c2 * y3;
+            f32 y1 = p1 * u + r1 - c1 * y2;
+            s1 = 2.0 * y1 - s1;
+            s2 = 2.0 * y2 - s2;
+            s3 = 2.0 * y3 - s3;
+            s4 = 2.0 * y4 - s4;
+            z = 2.0 * (y4 - hp) - z;
+            q0 = u;
+            q1 = y1 - y2;
+            q2 = y2 - y3;
+            q3 = y3 - y4;
+            q4 = y4;
+
+            // ---- to the VCA through its coupling high-pass
+            f32 yv = y4 * post * post_sh;
+            f32 yc = ao * (yv - zo);
+            zo = 2.0 * (yv - yc) - zo;
+            // the Overdrive's stage, after the coupling (the filter's DC offset would pin it to a rail
+            // and silence it): an offset tanh (even harmonics), unity at 0 for small signals; its own
+            // DC then blocked before the VCA (no thump under the envelope)
+            f32 ys = SH_T * tube(yc * gd / SH_T) * shg / gd;
+            f32 yh = ys - dc_x + SH_DC * dc_y;
+            dc_x = ys;
+            dc_y = yh;
+            // v3: low cutoffs brought back up (the user: shut, inaudible), up to x2 under 500 Hz
+            f32 lc = fmin(2.0, fmax(1.0, exp(0.35 * log(500.0 / fmax(50.0, fz)))));
+            vg_s = vg_s + A_VG * (vg - vg_s);
+            // v8 (the user: clicks at the attack): the VCA's gain through a short smoother: an S-shaped
+            // start instead of a slope jump, and no step when punch / accent jump at a retrigger
+            // v12 (the user: the accent's volume hit the distortion): the VCA carries the note and its punch,
+            // the accent's lift is a gain of its own after the distortion (their product: v11's VCA)
+            f32 pm = 1.0 + PUNCH * meg;
+            vca = vca + A_VCA * (veg * pm - vca);
+            ag = ag + A_VCA * (1.0 + av * sw_v / pm - ag);
+            f32 y = OUT_TRIM * vg_s * yh * lc * vca;
+            // ---- the Muffler: the part above the bass clipped
+            muff_lp = muff_lp + a_muff * (y - muff_lp);
+            f32 c = exp(mf_k);   // v12 (the user: it hardly changed the sound; v11: 0.5 / 0.18): 0.12 / 0.04; off 1000
+            if (c < 500.0)
+            {
+                f32 hi = y - muff_lp;
+                y = muff_lp + c * sat(hi / c);
+            }
+            // v11: Filter FM from the VCA (the Devil Fish's) or from the filter, continuous and inverted
+            fm_y = y * ag + fs_k * (-FM_PRE_G * OUT_TRIM * yh * lc - y * ag);   // (v12: before the distortion)
+            // (v2: no DC blocker after the VCA: the signal is AC-coupled before it, and a blocker here
+            // smeared each fast note end into a 0.1 s tail at -25 dB)
+//@BENCH
+            post_tick(y, ag);
+//@DEVICE
+            oss[i] = y;
+//@END
+        }
+
+        s1 = flush(s1); s2 = flush(s2); s3 = flush(s3); s4 = flush(s4); z = flush(z); zo = flush(zo);
+        q0 = flush(q0); q1 = flush(q1); q2 = flush(q2); q3 = flush(q3); q4 = flush(q4);
+        dc_x = flush(dc_x); dc_y = flush(dc_y); muff_lp = flush(muff_lp); fm_y = flush(fm_y);
+        meg = flush(meg); lag = flush(lag); ae_rise = flush(ae_rise); vca = flush(vca); ag = flush(ag); veg = flush(veg); sq_hp = flush(sq_hp); fwd_lp = flush(fwd_lp);
+//@BENCH
+        f32 o = post_out();
+        out_lr = <o, o>;
+//@DEVICE
+        os01 = <oss[0], oss[1]>;
+        os23 = <oss[2], oss[3]>;
+        acc_g = ag;
+//@END
+    }
+}
